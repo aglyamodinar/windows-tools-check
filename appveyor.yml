@@ -1,0 +1,65 @@
+# Standalone Windows x64 check. Run once with New build
+version: 1.0.{build}
+image: Visual Studio 2022
+max_jobs: 1
+clone_depth: 1
+skip_tags: true
+test: off
+deploy: off
+build_script:
+  - ps: |
+      $ErrorActionPreference = 'Stop'
+      if ($env:APPVEYOR_FORCED_BUILD -ne 'True' -or $env:APPVEYOR_PULL_REQUEST_NUMBER) {
+        Write-Host 'Manual check only. Select New build'
+        return
+      }
+      $base = [Environment]::GetFolderPath('ProgramFilesX86')
+      $vswhere = Join-Path $base 'Microsoft Visual Studio\Installer\vswhere.exe'
+      $vs = $null
+      if (Test-Path -LiteralPath $vswhere) {
+        $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.Component.MSBuild -property installationVersion
+      }
+      $kits = Join-Path $base 'Windows Kits\10'
+      $sdk = @(Get-ChildItem "$kits\Include\10.*" -Directory -ErrorAction SilentlyContinue | Where-Object {
+        $v = $_.Name
+        (Test-Path "$kits\Include\$v\um\Windows.h") -and
+        (Test-Path "$kits\Lib\$v\um\x64\kernel32.lib") -and
+        (Test-Path "$kits\Lib\$v\ucrt\x64\ucrt.lib") -and
+        (Test-Path "$kits\bin\$v\x64\rc.exe")
+      } | Select-Object -ExpandProperty Name)
+      $python = 'C:\Python311-x64\python.exe'
+      $py = $false
+      if (Test-Path $python) {
+        & $python -I -B -c "import sys; sys.exit(0 if sys.version_info[:2]==(3,11) and sys.version_info[:3]>=(3,11,9) and sys.maxsize>2**32 else 1)"
+        $py = $LASTEXITCODE -eq 0
+      }
+      $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+      $compile = $false
+      if (Test-Path $csc) {
+        'class Check { static int Main() { System.Console.WriteLine("Hello World!"); return System.IntPtr.Size == 8 ? 0 : 1; } }' | Set-Content -Encoding ASCII -Path Check.cs
+        & $csc /nologo /target:exe /platform:x64 /out:Check.exe Check.cs
+        if ($LASTEXITCODE -eq 0) {
+          & .\Check.exe
+          $compile = $LASTEXITCODE -eq 0
+        }
+      }
+      $report = [ordered]@{
+        os_version = [Environment]::OSVersion.Version.ToString()
+        architecture = $env:PROCESSOR_ARCHITECTURE
+        available_gib = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
+        interactive = [Environment]::UserInteractive
+        vs2022_cpp_msbuild = [string]$vs
+        windows_sdk_x64 = $sdk
+        python311_x64 = $py
+        powershell_core = [bool](Get-Command pwsh.exe -ErrorAction SilentlyContinue)
+        nuget = [bool](Get-Command nuget.exe -ErrorAction SilentlyContinue)
+        csc_x64_smoke_test = $compile
+        inno6 = (Test-Path "$base\Inno Setup 6\ISCC.exe")
+        inno_russian = (Test-Path "$base\Inno Setup 6\Languages\Russian.isl")
+      }
+      $report | ConvertTo-Json | Set-Content -Path windows-tools.json -Encoding UTF8
+      Get-Content -Path windows-tools.json
+      Push-AppveyorArtifact windows-tools.json
+      if (!$compile -or !$py -or !$vs -or !$sdk.Count -or !$report.nuget -or !$report.powershell_core -or !$report.inno6 -or !$report.inno_russian -or $report.available_gib -lt 6) {
+        throw 'Check windows-tools.json before using this machine for packaging'
+      }
